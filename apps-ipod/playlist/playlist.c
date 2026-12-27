@@ -98,6 +98,7 @@
 #include "mv.h"
 #include "debug.h"
 #include "audio.h"
+#include "audio/playback.h"
 #include "lcd.h"
 #include "kernel.h"
 #include "general.h"
@@ -132,6 +133,11 @@
 #include "database/path_key.h"
 #include "widgets/yesno.h"
 #include "dir.h"
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+#include <errno.h>
+#include "playlist/instantmix_recovery.h"
+#include "storage.h"
+#endif
 
 /* playlist elapsed percent, implemented in skin/skin_tokens.c */
 extern void wps_playlist_percent_prepare(void);
@@ -170,6 +176,19 @@ extern void wps_playlist_percent_prepare(void);
 
 /* Where playlist_set_aside() keeps the control file. */
 #define PLAYLIST_ASIDE_FILE PLAYLIST_CONTROL_FILE ".aside"
+
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+static bool recovery_pending;
+#endif
+
+static bool playlist_recovery_blocks_current(void)
+{
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    return recovery_pending;
+#else
+    return false;
+#endif
+}
 
 /*
     Each playlist index has a flag associated with it which identifies what
@@ -623,6 +642,261 @@ ssize_t playlist_line_path(const char *playlist, char *line, char *dest,
     return format_track_path(dest, line, size, dir, dirlen);
 }
 
+static unsigned int playlist_resume_path_crc(const char *path)
+{
+    const char *basename;
+    /* The volume identifier can change between saves and resumes. */
+    path_strip_volume(path, &basename, false);
+    if (basename == NULL)
+        basename = path;
+    NOTEF("%s: %s", __func__, basename);
+    return crc_32(basename, strlen(basename), -1);
+}
+
+#if defined(SIMULATOR) || (CONFIG_PLATFORM & PLATFORM_NATIVE)
+#define PLAYLIST_CANDIDATE_FILE PLAYLIST_CONTROL_FILE ".imnew"
+
+struct playlist_candidate {
+    int fd;
+    int count;
+#ifndef SIMULATOR
+    int allocation_handle;
+#endif
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    unsigned long created_tick;
+    unsigned int changes;
+    unsigned int resume_crc;
+    struct instantmix_recovery_log control_log;
+#endif
+    unsigned long indices[];
+};
+
+static struct playlist_candidate *candidate_alloc(int count)
+{
+    size_t size = sizeof(struct playlist_candidate) +
+                  (size_t)count * sizeof(unsigned long);
+#ifdef SIMULATOR
+    return malloc(size);
+#else
+    /* The opaque pointer must stay valid across filesystem yields. */
+    int handle = core_alloc_ex(size, &buflib_ops_locked);
+    if (handle <= 0)
+        return NULL;
+
+    struct playlist_candidate *candidate = core_get_data(handle);
+    candidate->allocation_handle = handle;
+    return candidate;
+#endif
+}
+
+static void candidate_free(struct playlist_candidate *candidate)
+{
+#ifdef SIMULATOR
+    free(candidate);
+#else
+    core_free(candidate->allocation_handle);
+#endif
+}
+
+static bool candidate_usb_busy(void)
+{
+#ifdef SIMULATOR
+    return false;
+#else
+    return usb_host_wants_storage();
+#endif
+}
+
+static bool candidate_path_is_usable(const char *path)
+{
+    char source[MAX_PATH];
+    char resolved[MAX_PATH];
+
+    if (!path || path[0] != '/' ||
+        strlcpy(source, path, sizeof(source)) >= sizeof(source) ||
+        strchr(source, '\r') || strchr(source, '\n'))
+        return false;
+
+    /* Check it with the same path rules as a track in a dynamic playlist. */
+    return format_track_path(resolved, source, sizeof(resolved), "/", 1) >= 0 &&
+           strcmp(path, resolved) == 0 &&
+           file_exists(resolved) && !dir_exists(resolved);
+}
+
+static bool candidate_log_record(int fd, const char *record, size_t length,
+                                 bool verify)
+{
+    if (candidate_usb_busy())
+        return false;
+
+    if (!verify)
+        return write(fd, record, length) == (ssize_t)length;
+
+    char actual[PLAYLIST_COMMAND_SIZE];
+    return read(fd, actual, length) == (ssize_t)length &&
+           memcmp(actual, record, length) == 0;
+}
+
+static bool candidate_log(struct playlist_candidate *candidate,
+                          const char *const *paths, bool verify)
+{
+    char record[PLAYLIST_COMMAND_SIZE];
+    int fd = candidate->fd;
+    int length = snprintf(record, sizeof(record), "P:%d::\n",
+                          PLAYLIST_CONTROL_FILE_VERSION);
+    if (length <= 0 || (size_t)length >= sizeof(record) ||
+        !candidate_log_record(fd, record, length, verify))
+        return false;
+
+    size_t offset = length;
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    uint32_t crc = verify ? crc_32r(record, length, UINT32_MAX) : 0;
+#endif
+    for (int i = 0; i < candidate->count; i++)
+    {
+        int prefix = snprintf(record, sizeof(record), "A:%d:-1:", i);
+        size_t path_length = strlen(paths[i]);
+        if (prefix <= 0 || (size_t)prefix + path_length + 1 > sizeof(record) ||
+            offset + prefix > PLAYLIST_SEEK_MASK)
+            return false;
+
+        memcpy(record + prefix, paths[i], path_length);
+        record[prefix + path_length] = '\n';
+        size_t size = prefix + path_length + 1;
+        if (!candidate_log_record(fd, record, size, verify))
+            return false;
+
+        if (verify)
+        {
+            candidate->indices[i] = PLAYLIST_INSERT_TYPE_INSERT |
+                                    (offset + prefix);
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+            crc = crc_32r(record, size, crc);
+#endif
+        }
+        offset += size;
+    }
+
+    if (verify && read(fd, record, 1) != 0)
+        return false;
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    if (verify)
+        candidate->control_log = (struct instantmix_recovery_log){
+            offset, crc ^ UINT32_MAX
+        };
+#endif
+    return true;
+}
+
+static bool candidate_reopen(struct playlist_candidate *candidate)
+{
+    int written_fd = candidate->fd;
+#ifdef SIMULATOR
+    /* The SIM commit will publish this inode using the verified descriptor. */
+    candidate->fd = open(PLAYLIST_CANDIDATE_FILE, O_RDWR);
+    bool same = candidate->fd >= 0 && fsamefile(written_fd, candidate->fd) == 1;
+    int closed = close(written_fd);
+    return same && closed == 0;
+#else
+    /* Release the writer and check close before validating the staged file. */
+    candidate->fd = -1;
+    if (close(written_fd) != 0 || candidate_usb_busy())
+        return false;
+
+    #ifdef HAVE_INSTANTMIX_PLAYBACK
+    /* After publication this descriptor must accept ordinary playlist edits. */
+    candidate->fd = open(PLAYLIST_CANDIDATE_FILE, O_RDWR);
+#else
+    candidate->fd = open(PLAYLIST_CANDIDATE_FILE, O_RDONLY);
+#endif
+    return candidate->fd >= 0;
+#endif
+}
+
+enum playlist_candidate_result playlist_candidate_discard(
+    struct playlist_candidate *candidate)
+{
+    if (!candidate)
+        return PLAYLIST_CANDIDATE_OK;
+
+    int closed = candidate->fd >= 0 ? close(candidate->fd) : 0;
+    int removed = remove(PLAYLIST_CANDIDATE_FILE);
+    candidate_free(candidate);
+    return closed == 0 && removed == 0 ? PLAYLIST_CANDIDATE_OK
+                                       : PLAYLIST_CANDIDATE_IO_ERROR;
+}
+
+enum playlist_candidate_result playlist_candidate_prepare(
+    const char *const *paths, int count, struct playlist_candidate **out)
+{
+    if (!out)
+        return PLAYLIST_CANDIDATE_INVALID;
+    *out = NULL;
+
+    playlist_read_lock(&current_playlist);
+    int capacity = current_playlist.max_playlist_size;
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    unsigned long created_tick = current_playlist.created_tick;
+    unsigned int changes = current_playlist.changes;
+#endif
+    playlist_read_unlock(&current_playlist);
+
+    if (!paths || count <= 0 || count > capacity ||
+        (size_t)count > (SIZE_MAX - sizeof(struct playlist_candidate)) /
+                        sizeof(unsigned long))
+        return PLAYLIST_CANDIDATE_INVALID;
+    if (audio_status() != 0 || candidate_usb_busy())
+        return PLAYLIST_CANDIDATE_BUSY;
+
+    for (int i = 0; i < count; i++)
+    {
+        if (candidate_usb_busy())
+            return PLAYLIST_CANDIDATE_BUSY;
+        if (!candidate_path_is_usable(paths[i]))
+            return PLAYLIST_CANDIDATE_INVALID;
+    }
+
+    if (audio_status() != 0 || candidate_usb_busy())
+        return PLAYLIST_CANDIDATE_BUSY;
+
+    struct playlist_candidate *candidate = candidate_alloc(count);
+    if (!candidate)
+        return PLAYLIST_CANDIDATE_NO_MEMORY;
+
+    candidate->fd = open(PLAYLIST_CANDIDATE_FILE, O_RDWR | O_CREAT | O_EXCL, 0666);
+    if (candidate->fd < 0)
+    {
+        candidate_free(candidate);
+        return PLAYLIST_CANDIDATE_IO_ERROR;
+    }
+    candidate->count = count;
+
+    enum playlist_candidate_result result = PLAYLIST_CANDIDATE_IO_ERROR;
+    if (candidate_log(candidate, paths, false) && !candidate_usb_busy() &&
+        fsync(candidate->fd) == 0 && candidate_reopen(candidate) &&
+        candidate_log(candidate, paths, true))
+    {
+        if (audio_status() == 0 && !candidate_usb_busy())
+        {
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+            candidate->created_tick = created_tick;
+            candidate->changes = changes;
+            candidate->resume_crc = playlist_resume_path_crc(paths[0]);
+#endif
+            *out = candidate;
+            return PLAYLIST_CANDIDATE_OK;
+        }
+        result = PLAYLIST_CANDIDATE_BUSY;
+    }
+    else if (candidate_usb_busy())
+        result = PLAYLIST_CANDIDATE_BUSY;
+
+    if (playlist_candidate_discard(candidate) != PLAYLIST_CANDIDATE_OK)
+        return PLAYLIST_CANDIDATE_IO_ERROR;
+    return result;
+}
+#endif
+
 /*
  * Initialize a new playlist for viewing/editing/playing.  dir is the
  * directory where the playlist is located and file is the filename.
@@ -655,6 +929,9 @@ static void new_playlist_unlocked(struct playlist_info* playlist,
  */
 static int check_control(struct playlist_info* playlist)
 {
+    if (playlist == &current_playlist && playlist_recovery_blocks_current())
+        return -1;
+
     int ret = 0;
     playlist_write_lock(playlist);
 
@@ -2024,6 +2301,143 @@ static struct buflib_callbacks ops = {
 
 /** Public interface **/
 
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+#define PLAYLIST_RECOVERY_STAGE PLAYLIST_CONTROL_FILE ".imrestore"
+static const struct instantmix_recovery_files active_recovery = {
+    PLAYLIST_CONTROL_FILE ".imtxn", PLAYLIST_CONTROL_FILE ".imundo"
+};
+static const struct instantmix_recovery_files staged_recovery = {
+    PLAYLIST_CONTROL_FILE ".imtxn.part", PLAYLIST_CONTROL_FILE ".imundo"
+};
+
+/* Do not turn an open error into evidence that a name is absent. */
+static bool recovery_absent(const char *path)
+{
+    int fd = open(path, O_RDONLY);
+    if (fd < 0)
+        return errno == ENOENT;
+    close(fd);
+    return false;
+}
+
+static void recovery_flush(void)
+{
+#if (CONFIG_PLATFORM & PLATFORM_NATIVE)
+    /* Best effort. ATA does not report all device writeback failures. */
+    storage_flush();
+#endif
+}
+
+static bool remove_recovery_scratch(const char *path)
+{
+    return remove(path) == 0 || errno == ENOENT;
+}
+
+/* Only called when no active record references the undo. */
+static bool discard_unarmed_recovery(void)
+{
+    return !usb_host_wants_storage() &&
+           remove_recovery_scratch(staged_recovery.record) &&
+           remove_recovery_scratch(active_recovery.undo);
+}
+
+static bool retire_recovery(void)
+{
+    recovery_flush();
+    if (usb_host_wants_storage() || remove(active_recovery.record) != 0)
+        return false;
+
+    recovery_flush();
+    if (!recovery_absent(active_recovery.record))
+        return false;
+
+    if (!usb_host_wants_storage() && !remove_recovery_scratch(active_recovery.undo))
+        DEBUGF("InstantMix undo cleanup failed\n");
+    return true;
+}
+
+static bool playlist_restore_from_undo(struct instantmix_recovery_record *record)
+{
+    enum instantmix_recovery_result result =
+        instantmix_recovery_stage_restore(&active_recovery, PLAYLIST_RECOVERY_STAGE, record);
+    if (result == INSTANTMIX_RECOVERY_EXISTS)
+    {
+        result = instantmix_recovery_verify_log(PLAYLIST_RECOVERY_STAGE, &record->old_log);
+        /* The private scratch name may hold a partial copy from a prior boot. */
+        if (result == INSTANTMIX_RECOVERY_INVALID && !usb_host_wants_storage() &&
+            remove(PLAYLIST_RECOVERY_STAGE) == 0)
+            result = instantmix_recovery_stage_restore(&active_recovery,
+                                                       PLAYLIST_RECOVERY_STAGE, record);
+    }
+    return result == INSTANTMIX_RECOVERY_OK && !usb_host_wants_storage() &&
+           rename(PLAYLIST_RECOVERY_STAGE, PLAYLIST_CONTROL_FILE) == 0 &&
+           instantmix_recovery_verify_log(PLAYLIST_CONTROL_FILE, &record->old_log) ==
+               INSTANTMIX_RECOVERY_OK;
+}
+
+static bool playlist_restore_recovery(struct instantmix_recovery_record *record)
+{
+    if (usb_host_wants_storage() || !recovery_absent(PLAYLIST_ASIDE_FILE) ||
+        !recovery_absent(staged_recovery.record) ||
+        record->old_resume.elapsed > UINT32_MAX || record->old_resume.offset > UINT32_MAX)
+        return false;
+
+    enum instantmix_recovery_result result;
+    if (record->old_log_present)
+    {
+        result = instantmix_recovery_verify_log(PLAYLIST_CONTROL_FILE, &record->old_log);
+        if (result != INSTANTMIX_RECOVERY_OK)
+        {
+            if (result != INSTANTMIX_RECOVERY_MISSING &&
+                (result != INSTANTMIX_RECOVERY_INVALID ||
+                 instantmix_recovery_verify_log(PLAYLIST_CONTROL_FILE, &record->new_log) !=
+                     INSTANTMIX_RECOVERY_OK))
+                return false;
+            if (!playlist_restore_from_undo(record))
+                return false;
+        }
+    }
+    else
+    {
+        if (instantmix_recovery_stage_restore(&active_recovery, PLAYLIST_RECOVERY_STAGE,
+                                              record) !=
+            INSTANTMIX_RECOVERY_OK)
+            return false;
+
+        result = instantmix_recovery_verify_log(PLAYLIST_CONTROL_FILE, &record->new_log);
+        if (result == INSTANTMIX_RECOVERY_OK)
+        {
+            if (usb_host_wants_storage() || remove(PLAYLIST_CONTROL_FILE) != 0)
+                return false;
+        }
+        else if (result != INSTANTMIX_RECOVERY_MISSING)
+            return false;
+    }
+
+    return settings_write_resume_sync(&record->old_resume);
+}
+
+static bool playlist_recover_at_boot(void)
+{
+    struct instantmix_recovery_record record;
+    enum instantmix_recovery_result result =
+        instantmix_recovery_load(active_recovery.record, &record);
+    if (result != INSTANTMIX_RECOVERY_MISSING &&
+        (result != INSTANTMIX_RECOVERY_OK || !playlist_restore_recovery(&record) ||
+         !retire_recovery()))
+        return false;
+
+    /* A process can exit before the record is armed or after it is retired. */
+    if (!usb_host_wants_storage())
+    {
+        discard_unarmed_recovery();
+        remove_recovery_scratch(PLAYLIST_CANDIDATE_FILE);
+        remove_recovery_scratch(PLAYLIST_RECOVERY_STAGE);
+    }
+    return true;
+}
+#endif
+
 /* Everything below takes the playlist mutex itself and may be called from any
  * thread; everything above assumes it is already held. */
 /*
@@ -2048,9 +2462,15 @@ void playlist_init(void)
     on_disk_playlist.control_fd = -1;
     playlist->max_playlist_size = global_settings.max_files_in_playlist;
 
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    recovery_pending = !playlist_recover_at_boot();
+    if (recovery_pending)
+        DEBUGF("InstantMix boot recovery pending; current playlist blocked\n");
+#endif
+
     /* A playlist set aside and never brought back: the power went while the
      * throwaway one was current. Before anything resumes. */
-    if (file_exists(PLAYLIST_ASIDE_FILE))
+    if (!playlist_recovery_blocks_current() && file_exists(PLAYLIST_ASIDE_FILE))
     {
         remove(PLAYLIST_CONTROL_FILE);
         rename(PLAYLIST_ASIDE_FILE, PLAYLIST_CONTROL_FILE);
@@ -2188,6 +2608,9 @@ bool playlist_is_from_artist(void)
  */
 int playlist_create(const char *dir, const char *file)
 {
+    if (playlist_recovery_blocks_current())
+        return -1;
+
     /* Whatever built the last playlist does not describe this one. */
     sound_mix_forget();
 
@@ -2238,6 +2661,9 @@ static bool aside_from_artist;
 
 bool playlist_set_aside(void)
 {
+    if (playlist_recovery_blocks_current())
+        return false;
+
     struct playlist_info* playlist = &current_playlist;
     bool had;
 
@@ -2262,6 +2688,9 @@ bool playlist_set_aside(void)
 
 bool playlist_bring_back(void)
 {
+    if (playlist_recovery_blocks_current())
+        return false;
+
     struct playlist_info* playlist = &current_playlist;
     bool had;
 
@@ -2480,7 +2909,6 @@ int playlist_get_display_index(void)
 unsigned int playlist_get_filename_crc32(struct playlist_info *playlist,
                                          int index)
 {
-    const char *basename;
     char filename[MAX_PATH]; /* path name of mp3 file */
     if (!playlist)
         playlist = &current_playlist;
@@ -2488,12 +2916,7 @@ unsigned int playlist_get_filename_crc32(struct playlist_info *playlist,
     if (get_track_filename(playlist, index, filename, sizeof(filename)) != 0)
         return -1;
 
-    /* remove the volume identifier it might change just use the relative part*/
-    path_strip_volume(filename, &basename, false);
-    if (basename == NULL)
-        basename = filename;
-    NOTEF("%s: %s", __func__, basename);
-    return crc_32(basename, strlen(basename), -1);
+    return playlist_resume_path_crc(filename);
 }
 
 /* returns index of first track in playlist */
@@ -3563,6 +3986,9 @@ static enum playlist_command pl_cmds_run(char cmd)
  */
 int playlist_resume(void)
 {
+    if (playlist_recovery_blocks_current())
+        return -1;
+
     char *buffer;
     size_t buflen;
     size_t readsize;
@@ -4010,7 +4436,7 @@ int playlist_set_current(struct playlist_info* playlist)
 {
     int result = -1;
 
-    if (!playlist || (check_control(playlist) < 0))
+    if (playlist_recovery_blocks_current() || !playlist || check_control(playlist) < 0)
     {
         playlist_close(playlist);
         return result;
@@ -4073,6 +4499,244 @@ out:
 
     return result;
 }
+
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+static bool arm_candidate_recovery(struct playlist_info *playlist,
+                                   const struct playlist_candidate *candidate,
+                                   unsigned long elapsed, unsigned long offset,
+                                   struct instantmix_recovery_record *record)
+{
+    if (instantmix_recovery_load(active_recovery.record, record) !=
+            INSTANTMIX_RECOVERY_MISSING || !discard_unarmed_recovery())
+        return false;
+
+    const char *old_path = playlist->control_filename;
+    int old = open(old_path, O_RDONLY);
+    if (old < 0)
+    {
+        if (errno != ENOENT || playlist->control_fd >= 0)
+            return false;
+        old_path = NULL;
+    }
+    else
+    {
+        bool matches = playlist->control_fd < 0 ||
+                       fsamefile(old, playlist->control_fd) == 1;
+        int closed = close(old);
+        if (!matches || closed != 0 || sync_control_unlocked(playlist) != 0)
+            return false;
+    }
+
+    const struct instantmix_recovery_resume old_resume = {
+        .index = global_status.resume_index,
+        .path_crc = global_status.resume_crc32,
+        .elapsed = global_status.resume_elapsed,
+        .offset = global_status.resume_offset,
+        .modified = global_status.resume_modified,
+    };
+    const struct instantmix_recovery_resume new_resume = {
+        .index = 0,
+        .path_crc = candidate->resume_crc,
+        .elapsed = elapsed,
+        .offset = offset,
+    };
+
+    /* Keep the old pair bootable even if the process exits before arming. */
+    if (!settings_write_resume_sync(&old_resume))
+        return false;
+
+    if (instantmix_recovery_prepare(&staged_recovery, old_path, PLAYLIST_CANDIDATE_FILE,
+                                    &old_resume, &new_resume) != INSTANTMIX_RECOVERY_OK ||
+        instantmix_recovery_load(staged_recovery.record, record) != INSTANTMIX_RECOVERY_OK ||
+        record->new_log.length != candidate->control_log.length ||
+        record->new_log.crc != candidate->control_log.crc ||
+        usb_host_wants_storage())
+    {
+        discard_unarmed_recovery();
+        return false;
+    }
+    recovery_flush();
+    int rc = rename(staged_recovery.record, active_recovery.record);
+    recovery_flush();
+    if (rc != 0 || !recovery_absent(staged_recovery.record) ||
+        instantmix_recovery_load(active_recovery.record, record) != INSTANTMIX_RECOVERY_OK ||
+        record->new_log.length != candidate->control_log.length ||
+        record->new_log.crc != candidate->control_log.crc)
+    {
+        if (recovery_absent(active_recovery.record))
+            discard_unarmed_recovery();
+        else
+            recovery_pending = true;
+        return false;
+    }
+    return true;
+}
+
+static bool rollback_candidate(struct playlist_info *playlist,
+                               struct instantmix_recovery_record *record)
+{
+    if (!playlist_restore_recovery(record))
+        return false;
+
+    if (playlist->control_fd >= 0)
+    {
+        /* The old descriptor may refer to an inode displaced by publication. */
+        int restored = open(playlist->control_filename, O_RDWR);
+        if (restored < 0)
+            return false;
+        if (close(playlist->control_fd) < 0)
+            DEBUGF("Could not close displaced playlist control file\n");
+        playlist->control_fd = restored;
+    }
+    return retire_recovery();
+}
+
+enum playlist_candidate_result playlist_candidate_commit(
+    struct playlist_candidate **owner)
+{
+    return playlist_candidate_commit_at(owner, 0, 0);
+}
+
+enum playlist_candidate_result playlist_candidate_commit_at(
+    struct playlist_candidate **owner, unsigned long elapsed, unsigned long offset)
+{
+    if (!owner || !*owner)
+        return PLAYLIST_CANDIDATE_INVALID;
+    if (playlist_recovery_blocks_current() || audio_status() != 0 ||
+        usb_host_wants_storage())
+        return PLAYLIST_CANDIDATE_BUSY;
+
+    struct playlist_candidate *candidate = *owner;
+    struct playlist_info *playlist = &current_playlist;
+    enum playlist_candidate_result result;
+
+    dc_thread_stop(playlist);
+    playlist_write_lock(playlist);
+
+    if (candidate->created_tick != playlist->created_tick ||
+        candidate->changes != playlist->changes)
+    {
+        result = PLAYLIST_CANDIDATE_STALE;
+        goto out;
+    }
+    if (candidate->count > playlist->max_playlist_size || !playlist->indices)
+    {
+        result = PLAYLIST_CANDIDATE_INVALID;
+        goto out;
+    }
+    /* An outstanding aside would restore a different queue at boot. */
+    if (!recovery_absent(PLAYLIST_ASIDE_FILE))
+    {
+        result = PLAYLIST_CANDIDATE_BUSY;
+        goto out;
+    }
+
+    result = PLAYLIST_CANDIDATE_IO_ERROR;
+    int staged = open(PLAYLIST_CANDIDATE_FILE, O_RDONLY);
+    if (staged < 0)
+        goto out;
+    bool same = fsamefile(staged, candidate->fd) == 1;
+    int closed = close(staged);
+    if (!same || closed < 0)
+        goto out;
+
+    if (audio_status() != 0 || usb_host_wants_storage())
+    {
+        result = PLAYLIST_CANDIDATE_BUSY;
+        goto out;
+    }
+
+    struct instantmix_recovery_record record;
+    if (!arm_candidate_recovery(playlist, candidate, elapsed, offset, &record))
+    {
+        if (recovery_pending)
+            empty_playlist_unlocked(playlist, true);
+        goto out;
+    }
+
+    /* The marker is complete before publication. A normal process restart
+     * rolls back while it exists, and sees the new pair after retirement. */
+    if (audio_status() != 0 || usb_host_wants_storage())
+    {
+        if (!retire_recovery())
+        {
+            recovery_pending = true;
+            empty_playlist_unlocked(playlist, true);
+        }
+        goto out;
+    }
+
+    int published = rename(PLAYLIST_CANDIDATE_FILE, playlist->control_filename);
+    recovery_flush();
+    /* A native rename can return an error after moving the file. Retain
+     * ownership only if both original names and contents still match. */
+    bool moved = recovery_absent(PLAYLIST_CANDIDATE_FILE);
+    if (published != 0 && !moved && !usb_host_wants_storage() &&
+        instantmix_recovery_verify_log(PLAYLIST_CANDIDATE_FILE, &record.new_log) ==
+            INSTANTMIX_RECOVERY_OK &&
+        (record.old_log_present ?
+            instantmix_recovery_verify_log(playlist->control_filename, &record.old_log) ==
+                INSTANTMIX_RECOVERY_OK : recovery_absent(playlist->control_filename)) &&
+        retire_recovery())
+        goto out;
+
+    int live = open(playlist->control_filename, O_RDONLY);
+    bool bound = live >= 0 && fsamefile(live, candidate->fd) == 1;
+    if (live >= 0 && close(live) != 0)
+        bound = false;
+    bool verified = moved && bound &&
+        instantmix_recovery_verify_log(playlist->control_filename, &record.new_log) ==
+            INSTANTMIX_RECOVERY_OK;
+    if (published != 0 || !verified ||
+        !settings_write_resume_sync(&record.new_resume) || !retire_recovery())
+    {
+        /* With ambiguous names or a possibly retired record, leave the
+         * evidence alone. Never unlink a second name for live FAT data. */
+        if (!verified || usb_host_wants_storage() ||
+            instantmix_recovery_load(active_recovery.record, &record) !=
+                INSTANTMIX_RECOVERY_OK || !rollback_candidate(playlist, &record))
+        {
+            recovery_pending = true;
+            empty_playlist_unlocked(playlist, true);
+        }
+        close(candidate->fd);
+        candidate_free(candidate);
+        *owner = NULL;
+        goto out;
+    }
+
+    int old_playlist_fd = playlist->fd;
+    int old_control_fd = playlist->control_fd;
+    playlist->fd = -1;
+    playlist->control_fd = -1;
+    empty_playlist_unlocked(playlist, true);
+    update_playlist_filename_unlocked(playlist, "", "");
+    playlist->control_fd = candidate->fd;
+    playlist->control_created = true;
+    playlist->amount = candidate->count;
+    playlist->last_shuffled_start = 0;
+    memcpy(playlist->indices, candidate->indices,
+           candidate->count * sizeof(playlist->indices[0]));
+    dc_init_filerefs(playlist, 0, candidate->count);
+    current_playlist_from_artist = false;
+    sound_mix_forget();
+
+    candidate_free(candidate);
+    *owner = NULL;
+    result = PLAYLIST_CANDIDATE_OK;
+
+    /* Closing displaced descriptors cannot undo the successful replacement. */
+    if (old_playlist_fd >= 0 && close(old_playlist_fd) < 0)
+        DEBUGF("Could not close displaced playlist file\n");
+    if (old_control_fd >= 0 && close(old_control_fd) < 0)
+        DEBUGF("Could not close displaced playlist control file\n");
+
+out:
+    playlist_write_unlock(playlist);
+    dc_thread_start(playlist, result == PLAYLIST_CANDIDATE_OK);
+    return result;
+}
+#endif
 
 /* set playlist->last_shuffle_start to playlist end for
    PLAYLIST_INSERT_LAST_SHUFFLED command purposes*/
@@ -4177,9 +4841,12 @@ int playlist_sort(struct playlist_info* playlist, bool start_current)
 }
 
 /* start playing current playlist at specified index/offset */
-void playlist_start(int start_index, unsigned long elapsed,
-                    unsigned long offset)
+static void playlist_start_at(int start_index, unsigned long elapsed,
+                              unsigned long offset, bool exact)
 {
+    if (playlist_recovery_blocks_current())
+        return;
+
     struct playlist_info* playlist = &current_playlist;
 
     /* let %pX re-measure the playlist, if any skin asked for it */
@@ -4194,9 +4861,24 @@ void playlist_start(int start_index, unsigned long elapsed,
 
     playlist_write_unlock(playlist);
 
-    audio_play(elapsed, offset);
+    if (exact)
+        audio_play_exact(elapsed, offset);
+    else
+        audio_play(elapsed, offset);
     audio_resume();
 }
+
+void playlist_start(int start_index, unsigned long elapsed, unsigned long offset)
+{
+    playlist_start_at(start_index, elapsed, offset, false);
+}
+
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+void playlist_start_exact(int index, unsigned long elapsed, unsigned long offset)
+{
+    playlist_start_at(index, elapsed, offset, true);
+}
+#endif
 
 void playlist_sync(struct playlist_info* playlist)
 {

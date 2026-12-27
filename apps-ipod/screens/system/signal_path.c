@@ -77,7 +77,7 @@ enum icon
     IC_SILENT, IC_VINYL, IC_COUNT
 };
 
-#define MAX_STAGES 19
+#define MAX_STAGES 20
 #define DETAIL_LEN INFO_DETAIL_LEN
 
 struct path
@@ -283,6 +283,11 @@ static void add_changes(struct path *p, unsigned long rate)
         strlcpy(add(p, IC_DITHER, true,
                     str(LANG_SIGNAL_PATH_DITHER))->detail[0],
                 str(LANG_SIGNAL_PATH_ROUNDED), DETAIL_LEN);
+
+    if (!p->sound_card && global_settings.digital_boost > 0 &&
+        global_settings.digital_boost <= 3)
+        snprintf(add(p, IC_COMPRESSOR, true, str(LANG_DIGITAL_BOOST))->detail[0],
+                 DETAIL_LEN, "+%d dB", 3 * global_settings.digital_boost);
 
 #ifdef HAVE_USB_HOST_AUDIO
     if (pcm_current_sink() == PCM_SINK_USB_HOST)

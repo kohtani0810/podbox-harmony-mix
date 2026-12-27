@@ -18,6 +18,7 @@
 #include "kernel.h"
 #include "input/action.h"
 #include "settings/settings.h"
+#include "playlist/instantmix_config.h"
 #include "rbpaths.h"
 #include "widgets/menu.h"
 #include "widgets/keyboard.h"
@@ -270,6 +271,9 @@ MENUITEM_SETTING(mood_playlist, &global_settings.mood_playlist,
                  maint_sound_callback);
 MENUITEM_SETTING(mix_length, &global_settings.mix_length,
                  maint_sound_callback);
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+MENUITEM_SETTING(instantmix_length, &global_settings.instantmix_length, NULL);
+#endif
 MENUITEM_SETTING(continue_playing, &global_settings.continue_playing,
                  maint_sound_callback);
 
@@ -1369,6 +1373,9 @@ MAKE_MENU(library_menu, ID2P(LANG_LIBRARY), 0, Icon_Playlist,
           &tagcache_menu,
           &art_cache_menu,
           &playlist_engine_menu,
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+          &instantmix_length,
+#endif
           &viewers_menu,
           &maintenance_menu);
 

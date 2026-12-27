@@ -11485,6 +11485,20 @@
   </voice>
 </phrase>
 <phrase>
+  id: LANG_DIGITAL_BOOST
+  desc: Digital music gain with linked stereo peak limiter
+  user: core
+  <source>
+    *: "Digital Boost"
+  </source>
+  <dest>
+    *: "デジタルブースト"
+  </dest>
+  <voice>
+    *: "デジタルブースト"
+  </voice>
+</phrase>
+<phrase>
   id: LANG_VOLUME_LIMIT
   desc: in sound_settings
   user: core
@@ -30733,5 +30747,93 @@
   </dest>
   <voice>
     *: "最長"
+  </voice>
+</phrase>
+
+<phrase>
+  id: LANG_INSTANTMIX_LENGTH
+  desc: Instant Mix Length
+  user: core
+  <source>
+    *: "Instant Mix Length"
+  </source>
+  <dest>
+    *: "Instant Mix の曲数"
+  </dest>
+  <voice>
+    *: "Instant Mix の曲数"
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_INSTANTMIX_BUILDING
+  desc: Creating Instant Mix...
+  user: core
+  <source>
+    *: "Creating Instant Mix..."
+  </source>
+  <dest>
+    *: "Instant Mix 作成中..."
+  </dest>
+  <voice>
+    *: "Instant Mix 作成中..."
+  </voice>
+</phrase>
+<phrase>
+  id: LANG_INSTANTMIX_PREPARE
+  desc: SIMULATOR context menu for Instant Mix
+  user: core
+  <source>
+    *: "Instant Mix"
+  </source>
+  <dest>
+    *: "Instant Mix"
+  </dest>
+  <voice>
+    *: "Instant Mix"
+  </voice>
+</phrase>
+
+<phrase>
+  id: LANG_INSTANTMIX_CANDIDATES
+  desc: SIMULATOR result, number of prepared Instant Mix candidates
+  user: core
+  <source>
+    *: "Candidates ready: %u"
+  </source>
+  <dest>
+    *: "再生候補 %u 曲"
+  </dest>
+  <voice>
+    *: "再生候補"
+  </voice>
+</phrase>
+
+<phrase>
+  id: LANG_INSTANTMIX_DB_MISSING
+  desc: SIMULATOR result, Instant Mix database is missing
+  user: core
+  <source>
+    *: "Instant Mix database not found"
+  </source>
+  <dest>
+    *: "Instant Mix DBがありません"
+  </dest>
+  <voice>
+    *: "Instant Mix DBがありません"
+  </voice>
+</phrase>
+
+<phrase>
+  id: LANG_INSTANTMIX_DB_INVALID
+  desc: SIMULATOR result, Instant Mix database is invalid
+  user: core
+  <source>
+    *: "Instant Mix database is invalid"
+  </source>
+  <dest>
+    *: "Instant Mix DBを読み込めません"
+  </dest>
+  <voice>
+    *: "Instant Mix DBを読み込めません"
   </voice>
 </phrase>

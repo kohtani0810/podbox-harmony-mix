@@ -38,6 +38,8 @@ database/libfile.c
 database/db_summary.c
 database/sound_index.c
 database/sound_mix.c
+database/instantmix_db.c
+database/instantmix_select.c
 database/sound_mood.c
 database/sound_cal.c
 playlist/mood_screen.c
@@ -61,6 +63,9 @@ screens/browse/ebook_shelf.c
 
 playlist/catalog.c
 playlist/playlist.c
+#if defined(SIMULATOR) && defined(__linux__) || (defined(IPOD_VIDEO) && (CONFIG_PLATFORM & PLATFORM_NATIVE) && !defined(BOOTLOADER))
+playlist/instantmix_recovery.c
+#endif
 playlist/viewer.c
 
 metadata/chapters.c

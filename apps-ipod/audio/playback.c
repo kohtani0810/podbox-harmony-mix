@@ -184,6 +184,7 @@ struct audio_resume_info
 {
     unsigned long elapsed;
     unsigned long offset;
+    bool exact;
 };
 
 /* Peeking functions can yield and mess us up */
@@ -1174,6 +1175,8 @@ static int shrink_callback(int handle, unsigned hints, void* start, size_t old_s
     /* A queued start keeps the place it asked for */
     if (play_queued)
         resume = *(struct audio_resume_info *)ev.data;
+    else
+        resume.exact = false;
 
     if (playing && (elapsed > 0 || offset > 0))
     {
@@ -3982,14 +3985,15 @@ static void audio_start_playback(const struct audio_resume_info *resume_info,
         queue_reply(&audio_queue, 0);
         return;
     }
-    static struct audio_resume_info resume = { 0, 0 };
+    static struct audio_resume_info resume;
     enum play_status old_status = play_status;
 
     /* A restart plays on where the queue was, failures and all */
     if (!(flags & AUDIO_START_RESTART))
         codec_failures_in_a_row = 0;
 
-    bool skip_resume_adjustments = false;
+    bool skip_resume_adjustments = resume_info && resume_info->exact;
+    resume.exact = skip_resume_adjustments;
     if (resume_info)
     {
         resume.elapsed = resume_info->elapsed;
@@ -4480,7 +4484,7 @@ static void audio_on_ff_rewind(long time)
                from the codec */
             audio_complete_codec_seek();
             /* track is not yet loaded so simply update resume details for upcoming finish_load_track and quit */
-            playing_id3_sync(&cur_info, &(struct audio_resume_info){ time, 0 }, true);
+            playing_id3_sync(&cur_info, &(struct audio_resume_info){ .elapsed = time }, true);
             return;
         }
 
@@ -5093,7 +5097,7 @@ bool audio_pausing_at_chapter_end(void)
 }
 
 /* Start playback at the specified elapsed time or offset */
-void audio_play(unsigned long elapsed, unsigned long offset)
+static void audio_play_at(unsigned long elapsed, unsigned long offset, bool exact)
 {
     logf("audio_play");
 
@@ -5105,7 +5109,17 @@ void audio_play(unsigned long elapsed, unsigned long offset)
 
     LOGFQUEUE("audio >| audio Q_AUDIO_PLAY: %lu %lX", elapsed, offset);
     audio_queue_send(Q_AUDIO_PLAY,
-                     (intptr_t)&(struct audio_resume_info){ elapsed, offset });
+                     (intptr_t)&(struct audio_resume_info){ elapsed, offset, exact });
+}
+
+void audio_play(unsigned long elapsed, unsigned long offset)
+{
+    audio_play_at(elapsed, offset, false);
+}
+
+void audio_play_exact(unsigned long elapsed, unsigned long offset)
+{
+    audio_play_at(elapsed, offset, true);
 }
 
 /* Stop playback if playing */

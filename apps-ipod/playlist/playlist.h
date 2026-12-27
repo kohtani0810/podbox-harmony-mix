@@ -13,6 +13,7 @@
 
 #include <stdbool.h>
 #include "config.h"
+#include "playlist/instantmix_config.h"
 #include "file.h"
 #include "kernel.h"
 #include "metadata.h"
@@ -114,6 +115,7 @@ struct playlist_insert_context {
 void playlist_init(void) INIT_ATTR;
 void playlist_shutdown(void);
 int playlist_create(const char *dir, const char *file);
+/* Linux SIM defers resume when an InstantMix boot recovery is unresolved. */
 int playlist_resume(void);
 /* Put the current playlist's control file to one side, leaving no current
    playlist, so a throwaway one can be built and played without losing it.
@@ -216,5 +218,48 @@ int playlist_directory_tracksearch(const char* dirname, bool recurse,
                                    int (*callback)(char*, void*),
                                    void* context);
 int playlist_remove_all_tracks(struct playlist_info *playlist);
+
+#if defined(SIMULATOR) || (CONFIG_PLATFORM & PLATFORM_NATIVE)
+struct playlist_candidate;
+
+enum playlist_candidate_result {
+    PLAYLIST_CANDIDATE_OK = 0,
+    PLAYLIST_CANDIDATE_INVALID = -1,
+    PLAYLIST_CANDIDATE_BUSY = -2,
+    PLAYLIST_CANDIDATE_NO_MEMORY = -3,
+    PLAYLIST_CANDIDATE_IO_ERROR = -4,
+    PLAYLIST_CANDIDATE_STALE = -5,
+};
+
+/* Prepare a detached candidate while playback is stopped. Paths are ordered,
+ * absolute UTF-8 filenames. On success the caller owns *out. On failure *out
+ * is NULL. Call after playlist_init() without the current playlist lock, from
+ * the UI path that serializes playback start and volume handover. Only one
+ * candidate may own the staging file. Discard it before releasing the volume.
+ * Only targets with HAVE_INSTANTMIX_PLAYBACK provide the commit API. */
+enum playlist_candidate_result playlist_candidate_prepare(
+    const char *const *paths, int count, struct playlist_candidate **out);
+
+/* Consume the candidate even if its staging file cannot be removed. */
+enum playlist_candidate_result playlist_candidate_discard(
+    struct playlist_candidate *candidate);
+
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+/* Commit a prepared candidate and set the in-memory resume point to its first
+ * track. Call from the serialized UI path while stopped, with no concurrent
+ * playback start or volume change. The staging file belongs to this API.
+ * A failure before publishing leaves *owner with the caller. Once published,
+ * the candidate is consumed and *owner is cleared, including on rollback.
+ * An active recovery record rolls back on process restart. Success requires
+ * saving the new resume and retiring the record. This is not a power-loss
+ * durability guarantee. Playback is started separately by the caller. */
+enum playlist_candidate_result playlist_candidate_commit(
+    struct playlist_candidate **owner);
+/* Store the first track's position in the same transaction as the queue. */
+enum playlist_candidate_result playlist_candidate_commit_at(
+    struct playlist_candidate **owner, unsigned long elapsed, unsigned long offset);
+void playlist_start_exact(int index, unsigned long elapsed, unsigned long offset);
+#endif
+#endif
 
 #endif /* __PLAYLIST_H__ */

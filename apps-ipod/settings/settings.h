@@ -16,6 +16,7 @@
 #include <stddef.h>
 #include "inttypes.h"
 #include "config.h"
+#include "playlist/instantmix_config.h"
 #include "audiohw.h" /* for the AUDIOHW_* defines */
 #include "skin/statusbar.h" /* for the statusbar values */
 #include "screens/playback/quick_screen.h"
@@ -373,6 +374,13 @@ void settings_load(void) INIT_ATTR;
 bool settings_load_config(const char* file, bool apply);
 
 void status_save(bool force);
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+struct instantmix_recovery_resume;
+/* Called during startup or with playback and volume handover serialized.
+ * Publish the boot-selected resume file, then update the in-memory tuple.
+ * File sync and readback do not guarantee durable directory replacement. */
+bool settings_write_resume_sync(const struct instantmix_recovery_resume *resume);
+#endif
 int settings_save(void);
 
 /* defines for the options paramater */
@@ -1208,6 +1216,8 @@ struct user_settings
     int usb_mode;
     int playback_log; /* 0=off, 1=generic (ROCKBOX_DIR/playback.log),
                          2=Audioscrobbler (/.scrobbler.log) */
+    int instantmix_length; /* Includes the seed, independent of Playlist Engine. */
+    int digital_boost; /* 0 off, 1..3 in 3 dB steps, linked peak limiter */
 };
 
 /* global settings */

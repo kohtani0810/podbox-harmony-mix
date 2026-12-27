@@ -43,6 +43,7 @@
 #include "pcm.h"
 #include "iap-usb.h"
 #include "settings.h"
+#include "playlist/instantmix_config.h"
 #include "rbpaths.h"
 #include "settings_list.h"
 #include "usb.h"
@@ -1009,6 +1010,9 @@ const struct settings_list settings[] = {
                   NULL, "volume limit",
                   volume_limit_load_from_cfg, volume_limit_write_to_cfg,
                   volume_limit_is_changed, volume_limit_set_default),
+    CHOICE_SETTING(F_NO_WRAP|F_TEMPVAR, digital_boost,
+                   LANG_DIGITAL_BOOST, 0, "digital boost", "off,3,6,9",
+                   NULL, 4, ID2P(LANG_OFF), "+3 dB", "+6 dB", "+9 dB"),
     SOUND_SETTING(0, balance, LANG_BALANCE, "balance", SOUND_BALANCE),
 /* Tone controls */
     SOUND_SETTING(F_NO_WRAP,bass, LANG_BASS, "bass", SOUND_BASS),
@@ -1613,6 +1617,10 @@ const struct settings_list settings[] = {
                    ID2P(LANG_ANALYSIS_THOROUGH), ID2P(LANG_ANALYSIS_QUICK)),
     INT_SETTING(0, mix_length, LANG_MIX_LENGTH, 40, "generated playlist length",
                 UNIT_INT, 5, SOUND_MIX_MAX, 5, NULL, NULL, NULL),
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+    INT_SETTING(0, instantmix_length, LANG_INSTANTMIX_LENGTH, 20, "instant mix length",
+                UNIT_INT, 10, 50, 10, NULL, NULL, NULL),
+#endif
     CHOICE_SETTING(0, mood_playlist, LANG_MOOD_PLAYLIST,
                    MIX_VARY_WEEKLY, "mood playlist",
                    "predictable,weekly,variable", NULL, 3,

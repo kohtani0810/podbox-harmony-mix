@@ -53,6 +53,14 @@
 #include "metadata.h"
 #include "database/sound_mix.h"
 #include "database/sound_index.h"
+#if defined(SIMULATOR) || defined(HAVE_INSTANTMIX_PLAYBACK)
+#include "database/instantmix_select.h"
+#include "pathfuncs.h"
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+#include "core_alloc.h"
+#include "usb.h"
+#endif
+#endif
 #include "screens/playback/sound_props.h"
 #include "screens/playback/track_info.h"
 #include "widgets/text_box.h"
@@ -693,6 +701,250 @@ static int sound_mix_callback(int action,
 
 MENUITEM_FUNCTION(sound_mix_item, 0, ID2P(LANG_SOUND_MIX),
                   sound_mix_run, sound_mix_callback, Icon_Audio);
+
+#if defined(SIMULATOR) || defined(HAVE_INSTANTMIX_PLAYBACK)
+static void instantmix_progress(unsigned int percent)
+{
+    /* The UI serializes Mix creation. Do not pace the work with sleeps.
+     * Force a first frame, redraw after the prompt, and let PodBox throttle
+     * the intermediate frames. */
+    static unsigned int last;
+    if (percent == 1)
+        last = 0;
+    if (percent <= last)
+        return;
+    last = percent;
+    if (percent == 1 || percent == 86 || percent == 90 || percent == 95)
+        splash_progress_set_delay(0);
+    splash_progress(percent, 100, ID2P(LANG_INSTANTMIX_BUILDING));
+}
+
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+/* The current track can change while reading the DB or asking the user.
+ * Freeze it only after approval. The candidate API requires stopped audio. */
+static bool instantmix_stop_seed(const char *seed, bool *was_paused,
+                                  unsigned long *elapsed, unsigned long *offset)
+{
+    int status = audio_status();
+    if (!(status & AUDIO_STATUS_PLAY) || usb_host_wants_storage())
+        return false;
+
+    *was_paused = (status & AUDIO_STATUS_PAUSE) != 0;
+    if (!*was_paused)
+        audio_pause();
+
+    const struct mp3entry *id3 = audio_current_track();
+    if (!(audio_status() & AUDIO_STATUS_PAUSE) || !id3 ||
+        strcmp(id3->path, seed) || usb_host_wants_storage())
+    {
+        if (!*was_paused)
+            audio_resume();
+        return false;
+    }
+
+    /* Capture after confirmation and pause, not before the DB search. */
+    *elapsed = id3->elapsed;
+    *offset = id3->offset;
+    audio_stop(); /* Saves the old queue's resume point before IMTX. */
+    return audio_status() == 0;
+}
+
+static void instantmix_restore_seed(const char *seed, bool was_paused)
+{
+    int index = global_status.resume_index;
+    struct playlist_track_info track;
+    if (audio_status() || usb_host_wants_storage() ||
+        index < 0 || index >= playlist_amount() ||
+        playlist_get_track_info(NULL, index, &track) < 0 ||
+        strcmp(track.filename, seed))
+        return;
+
+    playlist_start_exact(index, global_status.resume_elapsed, global_status.resume_offset);
+    if (was_paused)
+        audio_pause();
+}
+
+static int instantmix_play_selection(const char *seed,
+                                     struct instantmix_selection *selection)
+{
+    unsigned int count = selection->count + 1;
+    /* The audio thread can yield during confirmation. Keep paths pinned. */
+    int handle = core_alloc_ex(count * MAX_PATH, &buflib_ops_locked);
+    char (*paths)[MAX_PATH] = handle > 0 ? core_get_data(handle) : NULL;
+    const char *ordered[INSTANTMIX_MAX_CANDIDATES + 1];
+    struct playlist_candidate *candidate = NULL;
+    enum playlist_candidate_result result = PLAYLIST_CANDIDATE_NO_MEMORY;
+    bool from_wps = selected_file.context == CONTEXT_WPS;
+    bool was_playing = (audio_status() & AUDIO_STATUS_PLAY) != 0;
+    bool was_paused = false;
+    bool continuing = false;
+    unsigned long elapsed = 0, offset = 0;
+
+    if (paths)
+    {
+        ordered[0] = seed;
+        for (unsigned int i = 1; i < count; i++)
+        {
+            ordered[i] = paths[i - 1];
+            if (!instantmix_db_path(&selection->db, selection->ids[i - 1],
+                                    paths[i - 1]))
+            {
+                result = PLAYLIST_CANDIDATE_INVALID;
+                goto done;
+            }
+        }
+
+        /* Paths are copied. Free the temporary directory before pausing
+         * playback and reserving memory for the queue transaction. */
+        instantmix_db_release_directory(&selection->db);
+        instantmix_progress(86);
+        /* A list selection can be different from the track to resume on
+         * failure. Keep its path in the last slot, outside the new queue. */
+        char *previous = paths[count - 1];
+        if (from_wps || was_playing)
+        {
+            const struct mp3entry *current = audio_current_track();
+            if (!current || !current->path[0] || global_settings.party_mode)
+            {
+                result = PLAYLIST_CANDIDATE_BUSY;
+                goto done;
+            }
+            strmemccpy(previous, from_wps ? seed : current->path, MAX_PATH);
+            if (!warn_on_pl_erase())
+            {
+                result = PLAYLIST_CANDIDATE_OK;
+                goto done;
+            }
+            instantmix_progress(90);
+            if (!instantmix_stop_seed(previous, &was_paused, &elapsed, &offset))
+            {
+                result = PLAYLIST_CANDIDATE_BUSY;
+                goto done;
+            }
+            continuing = from_wps || !strcmp(previous, seed);
+        }
+        instantmix_progress(92);
+        result = playlist_candidate_prepare(ordered, count, &candidate);
+        if (result == PLAYLIST_CANDIDATE_OK)
+        {
+            if (!from_wps && !was_playing && !warn_on_pl_erase())
+                goto done;
+            instantmix_progress(95);
+            result = continuing ? playlist_candidate_commit_at(&candidate, elapsed, offset)
+                                : playlist_candidate_commit(&candidate);
+            if (result == PLAYLIST_CANDIDATE_OK)
+            {
+                instantmix_progress(100);
+                if (continuing)
+                {
+                    playlist_start_exact(0, elapsed, offset);
+                    if (was_paused)
+                        audio_pause();
+                }
+                else
+                    playlist_start(0, 0, 0);
+                context_menu_result = ONPLAY_START_PLAY;
+            }
+        }
+        if ((from_wps || was_playing) && result != PLAYLIST_CANDIDATE_OK)
+            instantmix_restore_seed(previous, was_paused);
+    }
+
+done:
+    if (handle > 0)
+        core_free(handle);
+    if (candidate)
+        playlist_candidate_discard(candidate);
+    if (result != PLAYLIST_CANDIDATE_OK)
+        splash(HZ * 2, ID2P(LANG_SOUND_MIX_FAILED));
+    return ONPLAY_OK;
+}
+#endif
+
+static int instantmix_prepare_run(void)
+{
+    char seed[MAX_PATH];
+    struct instantmix_selection selection;
+    enum instantmix_select_result result;
+
+    if (mix_seed_path(seed, sizeof(seed)) == NULL)
+    {
+        splash(HZ * 2, ID2P(LANG_SOUND_MIX_NO_TRACK));
+        return ONPLAY_OK;
+    }
+
+    /* Includes the seed. Never inherit the native Playlist Engine limit. */
+    int length = global_settings.instantmix_length;
+    if (length < 10 || length > 50 || length % 10 != 0)
+        length = 20;
+    unsigned int limit = length - 1;
+    /* The DB records absolute paths on the sync volume. The database
+     * browser can decorate the same track with /<HDD0> in front. */
+    const char *lookup = seed;
+#ifdef HAVE_MULTIVOLUME
+    int volume = path_strip_volume(seed, &lookup, false);
+    if (volume != ROOT_VOLUME && volume != 0)
+    {
+        splash(HZ * 2, ID2P(LANG_SOUND_MIX_NO_RECORD));
+        return ONPLAY_OK;
+    }
+#endif
+    instantmix_progress(1);
+    result = instantmix_selection_prepare_progress(&selection, lookup, limit,
+                                                  instantmix_progress);
+    switch (result)
+    {
+        case INSTANTMIX_SELECT_OK:
+            instantmix_progress(83);
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+            if (audio_status() == 0 || (audio_status() & AUDIO_STATUS_PLAY))
+            {
+                int onplay = instantmix_play_selection(seed, &selection);
+                instantmix_selection_close(&selection);
+                return onplay;
+            }
+#endif
+            splashf(HZ * 2, str(LANG_INSTANTMIX_CANDIDATES), selection.count);
+            instantmix_selection_close(&selection);
+            break;
+        case INSTANTMIX_SELECT_DB_MISSING:
+            splash(HZ * 2, ID2P(LANG_INSTANTMIX_DB_MISSING));
+            break;
+        case INSTANTMIX_SELECT_DB_INVALID:
+            splash(HZ * 2, ID2P(LANG_INSTANTMIX_DB_INVALID));
+            break;
+        case INSTANTMIX_SELECT_SEED_MISSING:
+            splash(HZ * 2, ID2P(LANG_SOUND_MIX_NO_RECORD));
+            break;
+        case INSTANTMIX_SELECT_NO_CANDIDATES:
+            splash(HZ * 2, ID2P(LANG_SOUND_MIX_NONE));
+            break;
+    }
+
+    return ONPLAY_OK;
+}
+
+static int instantmix_prepare_callback(int action,
+                                       const struct menu_item_ex *this_item,
+                                       struct gui_synclist *this_list)
+{
+    (void)this_item;
+    (void)this_list;
+
+    if (action == ACTION_REQUEST_MENUITEM &&
+        ((selected_file.attr & FILE_ATTR_MASK) != FILE_ATTR_AUDIO ||
+         (selected_file.context != CONTEXT_WPS &&
+          selected_file.context != CONTEXT_ID3DB &&
+          selected_file.path == NULL)))
+        return ACTION_EXIT_MENUITEM;
+
+    return action;
+}
+
+MENUITEM_FUNCTION(instantmix_prepare_item, 0, ID2P(LANG_INSTANTMIX_PREPARE),
+                  instantmix_prepare_run, instantmix_prepare_callback,
+                  Icon_Audio);
+#endif
 
 /* How long a wind-down runs, in minutes: 0 is Default, first. */
 static const int winddown_minutes[] = { 0, 15, 30, 45, 60, 90, 120 };
@@ -2823,6 +3075,9 @@ MAKE_ONPLAYMENU_TITLED( wps_context_menu,
            &sleep_timer_item,
            &wps_speed_item,
            &sound_mix_item,
+#if defined(SIMULATOR) || defined(HAVE_INSTANTMIX_PLAYBACK)
+           &instantmix_prepare_item,
+#endif
            &wps_playlist_menu, &cat_playlist_menu,
            &theme_options_item,
            &wps_more_menu,
@@ -2842,6 +3097,9 @@ MAKE_ONPLAYMENU_TITLED( browser_context_menu,
            &select_item,
            &cat_playlist_menu,
            &sound_mix_item, &winddown_item,
+#if defined(SIMULATOR) || defined(HAVE_INSTANTMIX_PLAYBACK)
+           &instantmix_prepare_item,
+#endif
            &rating_item, &album_rating_item,
            &go_to_album_item, &go_to_artist_item,
            &go_to_podcast_item, &go_to_audiobook_item, &go_to_author_item,

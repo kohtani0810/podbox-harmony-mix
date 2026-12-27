@@ -134,6 +134,7 @@ static int volume_limit_callback(int action,
 /** Sound menu **/
 MENUITEM_SETTING(volume, &global_status.volume, VOLUME_ROW);
 MENUITEM_SETTING(volume_limit, &global_settings.volume_limit, volume_limit_callback);
+MENUITEM_SETTING(digital_boost, &global_settings.digital_boost, NULL);
 MENUITEM_FUNCTION(sound_profiles, MENU_FUNC_CHECK_RETVAL,
                   ID2P(LANG_SOUND_PROFILES), sound_profiles_screen,
                   NULL, Icon_NOICON);
@@ -547,6 +548,7 @@ MAKE_MENU(sound_settings, ID2P(LANG_SOUND_SETTINGS), NULL, Icon_Audio,
 #endif
           &volume
           ,&volume_limit
+          ,&digital_boost
           ,&sound_profiles
           ,&equalizer_menu
           ,&bass

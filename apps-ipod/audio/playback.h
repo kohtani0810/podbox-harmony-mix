@@ -74,6 +74,8 @@ struct bufopen_bitmap_data {
 
 /* Functions */
 unsigned int audio_track_count(void);
+/* Continuing the same track after a queue change must not apply rewind. */
+void audio_play_exact(unsigned long elapsed, unsigned long offset);
 long audio_filebufused(void);
 void audio_pre_ff_rewind(void);
 void audio_skip(int direction);

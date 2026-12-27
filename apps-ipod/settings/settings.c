@@ -118,6 +118,9 @@ static long lasttime = 0;
 #include "screens/settings/eq_settings.h"  /* eq_apply */
 #include "screens/settings/eq_correction.h" /* eq_correction_forget */
 #include "system/output_sound.h"
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+#include "playlist/instantmix_recovery.h"
+#endif
 
 #ifdef LOGF_ENABLE
 static char *debug_get_flags(uint32_t flags);
@@ -1006,7 +1009,29 @@ bool settings_is_changed(const struct settings_list *setting)
  * so a power cut or a full disk never leaves a short file under the name a
  * boot promotes and loads -- a short config.cfg puts every setting past the
  * cut back to its default. */
-static bool settings_write_config(const char* filename, int options)
+static bool resume_file_matches(const char *filename, size_t length, uint32_t crc)
+{
+    int fd = open(filename, O_RDONLY);
+    if (fd < 0)
+        return false;
+
+    unsigned char buffer[128];
+    uint32_t actual = UINT32_MAX;
+    while (length > 0)
+    {
+        size_t chunk = MIN(length, sizeof(buffer));
+        ssize_t count = read(fd, buffer, chunk);
+        if (count <= 0)
+            break;
+        actual = crc_32r(buffer, count, actual);
+        length -= count;
+    }
+    bool matches = length == 0 && actual == crc && read(fd, buffer, 1) == 0;
+    return close(fd) == 0 && matches;
+}
+
+static bool settings_write_config_locked(const char *filename, int options,
+                                         struct system_status *resume)
 {
     logf("%s\r\n", __func__);
     int i;
@@ -1014,19 +1039,14 @@ static bool settings_write_config(const char* filename, int options)
     static char part[MAX_PATH];    /* under settings_line_mtx, as below */
     bool ok = true;
     char *value = settings_line;   /* not the stack -- see settings_line */
+    uint32_t crc = UINT32_MAX;
+    size_t length = 0;
 
-    mutex_lock(&settings_line_mtx);
     if (snprintf(part, sizeof(part), "%s.part", filename) >= (int)sizeof(part))
-    {
-        mutex_unlock(&settings_line_mtx);
         return false;
-    }
     fd = open(part,O_CREAT|O_TRUNC|O_WRONLY, 0666);
     if (fd < 0)
-    {
-        mutex_unlock(&settings_line_mtx);
         return false;
-    }
 
     if (options != SETTINGS_SAVE_RESUMEINFO)
     {
@@ -1077,6 +1097,20 @@ static bool settings_write_config(const char* filename, int options)
             case SETTINGS_SAVE_RESUMEINFO:
                 if (!(setting->flags & F_RESUMESETTING))
                     continue;
+                if (resume)
+                {
+                    /* Resume settings are offsets within global_status. */
+                    uintptr_t offset = (uintptr_t)setting->setting -
+                                       (uintptr_t)&global_status;
+                    if (offset >= sizeof(*resume))
+                    {
+                        ok = false;
+                        continue;
+                    }
+                    held = *setting;
+                    held.setting = (char *)resume + offset;
+                    setting = &held;
+                }
                 break;
             case SETTINGS_SAVE_THEME_OVERLAY:
                 /* Only what the user changed by hand under this theme. */
@@ -1108,21 +1142,82 @@ static bool settings_write_config(const char* filename, int options)
         cfg_to_string(setting, value, SETTINGS_MAX_LINE);
         logf("Written: '%s: %s'\r\n",setting->cfg_name, value);
 
-        if (fdprintf(fd,"%s: %s\r\n",setting->cfg_name,value)
-            != (int)(strlen(setting->cfg_name) + strlen(value) + 4))
+        size_t name_len = strlen(setting->cfg_name);
+        size_t value_len = strlen(value);
+        if (fdprintf(fd, "%s: %s\r\n", setting->cfg_name, value)
+            != (int)(name_len + value_len + 4))
             ok = false;
+        if (resume)
+        {
+            crc = crc_32r(setting->cfg_name, name_len, crc);
+            crc = crc_32r(": ", 2, crc);
+            crc = crc_32r(value, value_len, crc);
+            crc = crc_32r("\r\n", 2, crc);
+            length += name_len + value_len + 4;
+        }
     } /* for(...) */
+    if (resume && ok && (usb_host_wants_storage() || fsync(fd) != 0))
+        ok = false;
     if (close(fd) < 0)
         ok = false;
+    if (resume && ok)
+        ok = !usb_host_wants_storage() && resume_file_matches(part, length, crc);
 
-    if (!ok || rename(part, filename) < 0)
+    if (!ok || (resume && usb_host_wants_storage()))
     {
         remove(part);
-        ok = false;
+        return false;
+    }
+    if (rename(part, filename) < 0)
+    {
+        /* FAT may already have changed names. Let recovery reconcile
+         * a failed resume publication instead of deleting a possible alias. */
+        if (!resume)
+            remove(part);
+        return false;
+    }
+    return !resume || (!usb_host_wants_storage() &&
+                       resume_file_matches(filename, length, crc));
+}
+
+static bool settings_write_config(const char *filename, int options)
+{
+    mutex_lock(&settings_line_mtx);
+    bool ok = settings_write_config_locked(filename, options, NULL);
+    mutex_unlock(&settings_line_mtx);
+    return ok;
+}
+
+#ifdef HAVE_INSTANTMIX_PLAYBACK
+bool settings_write_resume_sync(const struct instantmix_recovery_resume *resume)
+{
+    if (!resume || (resume->index > INT_MAX && resume->index != UINT32_MAX) ||
+        resume->elapsed > UINT32_MAX || resume->offset > UINT32_MAX ||
+        usb_host_wants_storage())
+        return false;
+
+    mutex_lock(&settings_line_mtx);
+    struct system_status snapshot = global_status;
+    snapshot.resume_index = resume->index == UINT32_MAX ? -1 : (int)resume->index;
+    snapshot.resume_crc32 = resume->path_crc;
+    snapshot.resume_elapsed = resume->elapsed;
+    snapshot.resume_offset = resume->offset;
+    snapshot.resume_modified = resume->modified;
+
+    bool ok = settings_write_config_locked(RESUMEFILE_TEMP, SETTINGS_SAVE_RESUMEINFO,
+                                           &snapshot);
+    if (ok)
+    {
+        global_status.resume_index = snapshot.resume_index;
+        global_status.resume_crc32 = snapshot.resume_crc32;
+        global_status.resume_elapsed = snapshot.resume_elapsed;
+        global_status.resume_offset = snapshot.resume_offset;
+        global_status.resume_modified = snapshot.resume_modified;
     }
     mutex_unlock(&settings_line_mtx);
     return ok;
 }
+#endif
 
 static void flush_global_status_callback(void)
 {

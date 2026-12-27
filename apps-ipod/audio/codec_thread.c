@@ -42,6 +42,7 @@
 #include "audio/codec_cop.h"
 #include "system/debug_log.h"
 #include "settings/settings.h"
+#include "digital_boost.h"
 
 /* Define LOGF_ENABLE to enable logf output in this file */
 /*#define LOGF_ENABLE*/
@@ -198,6 +199,7 @@ void codec_thread_do_callback(void (*fn)(void), unsigned int *id)
 /** Codec API callbacks **/
 
 #define CODEC_INSERT_STEP 1024
+static struct boost_limiter music_boost;
 
 static void codec_pcmbuf_insert_callback(
         const void *ch1, const void *ch2, int count)
@@ -233,10 +235,13 @@ static void codec_pcmbuf_insert_callback(
             if (dst.bufcount > CODEC_INSERT_STEP)
                 dst.bufcount = CODEC_INSERT_STEP;
 
+            int16_t *samples = dst.p16out;
             dsp_process(ci.dsp, &src, &dst, true);
 
             if (dst.remcount > 0)
             {
+                digital_boost_process(&music_boost, samples, dst.remcount,
+                                      global_settings.digital_boost);
                 pcmbuf_write_complete(dst.remcount, ci.id3->elapsed,
                                       ci.id3->offset);
                 yield();
@@ -455,6 +460,7 @@ static void load_codec(const struct codec_load_info *ev_data)
     if (!encoder)
     {
         /* Do this now because codec may set some things up at load time */
+        music_boost.gain = 0;
         dsp_configure(ci.dsp, DSP_RESET, 0);
         codec_stereo_mode = STEREO_NONINTERLEAVED;
         codec_depth = NATIVE_DEPTH;
